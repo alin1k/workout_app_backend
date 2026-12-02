@@ -26,6 +26,21 @@ def delete_exercise(exercise_id: int):
     return "", 204
 
 
+@exercises_bp.put("/<int:exercise_id>/warmup")
+@jwt_required()
+def set_warmup(exercise_id: int):
+    data = request.get_json(silent=True) or {}
+    exercise = exercise_service.set_warmup(exercise_id, data, _user_id())
+    return jsonify(exercise.to_dict())
+
+
+@exercises_bp.delete("/<int:exercise_id>/warmup")
+@jwt_required()
+def delete_warmup(exercise_id: int):
+    exercise_service.delete_warmup(exercise_id, _user_id())
+    return "", 204
+
+
 @exercises_bp.post("/<int:exercise_id>/sets")
 @jwt_required()
 def add_set(exercise_id: int):

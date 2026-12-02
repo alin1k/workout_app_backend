@@ -257,7 +257,10 @@ def list_sessions(
             func.coalesce(Workout.performed_at, Workout.created_at).desc(),
             Workout.id.desc(),
         )
-        .options(selectinload(Workout.exercises).selectinload(Exercise.sets))
+        .options(
+            selectinload(Workout.exercises).selectinload(Exercise.sets),
+            selectinload(Workout.exercises).selectinload(Exercise.warmup_sets),
+        )
         .limit(limit)
         .offset(offset)
         .all()
@@ -265,12 +268,11 @@ def list_sessions(
 
     sessions = []
     for workout in workouts:
-        sets = [
-            s
-            for exercise in workout.exercises
-            if exercise.exercise_type_id == exercise_type_id
-            for s in exercise.sets
-        ]
+        entries = [e for e in workout.exercises if e.exercise_type_id == exercise_type_id]
+        sets = [s for exercise in entries for s in exercise.sets]
+        # If the type appears twice in one workout, the first entry's warm-ups
+        # stand for the session (you only warm up for a movement once).
+        warmup = next((e.warmup_dict() for e in entries if e.warmup_sets), None)
         sessions.append({
             "workout_id": workout.id,
             "workout_name": workout.name,
@@ -279,5 +281,6 @@ def list_sessions(
                 {"reps": s.reps, "weight": s.weight}
                 for s in sorted(sets, key=lambda s: (s.set_number, s.id))
             ],
+            "warmup": warmup,
         })
     return sessions, total

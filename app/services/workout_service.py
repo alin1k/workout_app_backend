@@ -7,6 +7,7 @@ from app.extensions import db
 from app.models.exercise import Exercise
 from app.models.exercise_type import ExerciseType
 from app.models.workout import Workout
+from app.services import warmup_service
 from app.services.errors import NotFoundError, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -115,12 +116,18 @@ def add_exercise(workout_id: int, data: dict, user_id: int) -> Exercise:
         )
         order = (max_order or 0) + 1
 
+    # Optional {"count", "goal_weight"}; validated before anything is written.
+    warmup = data.get("warmup")
+    warmup_args = warmup_service.parse_warmup(warmup) if warmup is not None else None
+
     exercise = Exercise(
         workout_id=workout_id,
         exercise_type_id=exercise_type_id,
         order=order,
     )
     db.session.add(exercise)
+    if warmup_args:
+        warmup_service.apply_warmup(exercise, *warmup_args)
     db.session.commit()
     logger.info(
         "Added exercise id=%s to workout id=%s (type=%s, order=%s)",

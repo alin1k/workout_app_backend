@@ -10,6 +10,10 @@ class Exercise(db.Model):
     __table_args__ = (
         # `order` is a SQL reserved word, so it must be quoted in the CHECK expression.
         CheckConstraint('"order" > 0', name="ck_exercises_order_positive"),
+        CheckConstraint(
+            "warmup_goal_weight IS NULL OR warmup_goal_weight > 0",
+            name="ck_exercises_warmup_goal_weight_positive",
+        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -26,6 +30,8 @@ class Exercise(db.Model):
         index=True,
     )
     order = db.Column(db.Integer, nullable=False, default=1)
+    # Working-set goal the warm-ups were built from; NULL when there are none.
+    warmup_goal_weight = db.Column(db.Float, nullable=True)
 
     workout = db.relationship("Workout", back_populates="exercises")
     exercise_type = db.relationship("ExerciseType")
@@ -34,6 +40,12 @@ class Exercise(db.Model):
         back_populates="exercise",
         cascade="all, delete-orphan",
         order_by="ExerciseSet.set_number",
+    )
+    warmup_sets = db.relationship(
+        "WarmupSet",
+        back_populates="exercise",
+        cascade="all, delete-orphan",
+        order_by="WarmupSet.set_number",
     )
 
     @validates("order")
@@ -48,6 +60,14 @@ class Exercise(db.Model):
             raise ValidationError("order must be positive", field=key)
         return ivalue
 
+    def warmup_dict(self) -> dict | None:
+        if not self.warmup_sets:
+            return None
+        return {
+            "goal_weight": self.warmup_goal_weight,
+            "sets": [w.to_dict() for w in self.warmup_sets],
+        }
+
     def to_dict(self, include_sets: bool = True) -> dict:
         out = {
             "id": self.id,
@@ -58,4 +78,5 @@ class Exercise(db.Model):
         }
         if include_sets:
             out["sets"] = [s.to_dict() for s in self.sets]
+            out["warmup"] = self.warmup_dict()
         return out

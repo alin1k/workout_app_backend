@@ -6,6 +6,7 @@ from app.extensions import db
 from app.models.exercise import Exercise
 from app.models.exercise_set import ExerciseSet
 from app.models.workout import Workout
+from app.services import warmup_service
 from app.services.errors import NotFoundError, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,26 @@ def update_exercise(exercise_id: int, data: dict, user_id: int):
 
     db.session.commit()
     return exercise.workout
+
+
+def set_warmup(exercise_id: int, data: dict, user_id: int) -> Exercise:
+    """Replace an exercise's warm-up sets from `{"count", "goal_weight"}`."""
+    exercise = get_exercise(exercise_id, user_id)
+    count, goal_weight = warmup_service.parse_warmup(data)
+    warmup_service.apply_warmup(exercise, count, goal_weight)
+    db.session.commit()
+    logger.info(
+        "Set %s warm-up set(s) on exercise id=%s (goal %s kg)",
+        count, exercise_id, goal_weight,
+    )
+    return exercise
+
+
+def delete_warmup(exercise_id: int, user_id: int) -> None:
+    exercise = get_exercise(exercise_id, user_id)
+    warmup_service.clear_warmup(exercise)
+    db.session.commit()
+    logger.info("Removed warm-ups from exercise id=%s", exercise_id)
 
 
 def _move_exercise(exercise: Exercise, target_order) -> None:

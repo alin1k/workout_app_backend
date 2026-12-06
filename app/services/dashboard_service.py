@@ -278,7 +278,7 @@ def list_sessions(
             "workout_name": workout.name,
             "date": _effective_date(workout).isoformat(),
             "sets": [
-                {"reps": s.reps, "weight": s.weight}
+                {"reps": s.reps, "weight": s.weight, "rir": s.rir}
                 for s in sorted(sets, key=lambda s: (s.set_number, s.id))
             ],
             "warmup": warmup,

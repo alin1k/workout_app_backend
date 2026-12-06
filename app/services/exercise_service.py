@@ -12,7 +12,7 @@ from app.services.errors import NotFoundError, ValidationError
 logger = logging.getLogger(__name__)
 
 # Fields the client is allowed to mutate via PATCH /api/v1/sets/<id>.
-_MUTABLE_SET_FIELDS = ("reps", "weight")
+_MUTABLE_SET_FIELDS = ("reps", "weight", "rir")
 
 # Fields the client is allowed to mutate via PATCH /api/v1/exercises/<id>.
 _MUTABLE_EXERCISE_FIELDS = ("order",)
@@ -129,13 +129,14 @@ def add_set(exercise_id: int, data: dict, user_id: int) -> ExerciseSet:
         set_number=set_number,
         reps=data.get("reps"),
         weight=data.get("weight"),
+        rir=data.get("rir"),
     )
     db.session.add(exercise_set)
     db.session.commit()
     logger.info(
-        "Added set id=%s to exercise id=%s (#%s, %s reps, %s kg)",
+        "Added set id=%s to exercise id=%s (#%s, %s reps, %s kg, RIR %s)",
         exercise_set.id, exercise_id, exercise_set.set_number,
-        exercise_set.reps, exercise_set.weight,
+        exercise_set.reps, exercise_set.weight, exercise_set.rir,
     )
     return exercise_set
 
@@ -174,6 +175,8 @@ def update_set(set_id: int, data: dict, user_id: int) -> ExerciseSet:
         exercise_set.reps = data["reps"]
     if "weight" in data:
         exercise_set.weight = data["weight"]
+    if "rir" in data:
+        exercise_set.rir = data["rir"]
 
     db.session.commit()
     logger.info("Updated set id=%s fields=%s", set_id, provided)

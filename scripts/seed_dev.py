@@ -187,8 +187,12 @@ def seed_workouts(user: User, spec: dict, movements: dict[str, ExerciseType], re
             for set_number, rep_count in enumerate(reps, 1):
                 # Bodyweight movements progress by a rep per round instead of by load.
                 rep_count += round_no if start is None else 0
+                # RIR is optional: the first round of each template has none (like
+                # history logged before RIR existed); later rounds get harder set by
+                # set, ending at RIR 0 or 1 depending on the round. 3 is shown as "2+".
+                rir = None if round_no == 0 else min(3, len(reps) - set_number + round_no % 2)
                 exercise.sets.append(
-                    ExerciseSet(set_number=set_number, reps=rep_count, weight=weight)
+                    ExerciseSet(set_number=set_number, reps=rep_count, weight=weight, rir=rir)
                 )
             workout.exercises.append(exercise)
         db.session.add(workout)

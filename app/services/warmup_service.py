@@ -23,13 +23,11 @@ WARMUP_SCHEMES: dict[int, list[tuple[int, int, int]]] = {
     4: [(45, 6, 10), (60, 4, 6), (75, 3, 5), (85, 2, 4)],
 }
 
-# Plates go up in 2.5 kg steps.
-_ROUND_TO = 2.5
-
-
 def _round_weight(value: float) -> float:
-    # Half rounds up (not Python's round-half-to-even) to match the client preview.
-    return math.floor(value / _ROUND_TO + 0.5) * _ROUND_TO
+    # The exact weight to 2 decimals, as a reference: the user picks the closest
+    # load they have. Half rounds up (not Python's round-half-to-even) to match
+    # the client preview.
+    return math.floor(value * 100 + 0.5) / 100
 
 
 def parse_warmup(data) -> tuple[int, float]:

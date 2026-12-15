@@ -3,7 +3,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.api_version import API_PREFIX
 from app.pagination import paginated_response, parse_pagination
-from app.services import dashboard_service
+from app.services import dashboard_service, wrapped_service
 from app.services.errors import ValidationError
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix=f"{API_PREFIX}/dashboard")
@@ -23,6 +23,16 @@ def summary():
 @jwt_required()
 def activity():
     return jsonify(dashboard_service.get_activity(_user_id(), _activity_days()))
+
+
+@dashboard_bp.get("/wrapped")
+@jwt_required()
+def wrapped():
+    """The year in review. `tz` (IANA name, default UTC) decides which year,
+    month, weekday and hour each workout falls in; `year` defaults to the
+    current one in that timezone."""
+    tz = wrapped_service.resolve_timezone(request.args.get("tz"))
+    return jsonify(wrapped_service.get_wrapped(_user_id(), _wrapped_year(tz), tz))
 
 
 @dashboard_bp.get("/progress/<int:exercise_type_id>")
@@ -74,3 +84,13 @@ def _activity_days() -> int:
             field="days",
         )
     return days
+
+
+def _wrapped_year(tz) -> int:
+    raw = request.args.get("year")
+    if raw is None or raw == "":
+        return wrapped_service.current_year(tz)
+    try:
+        return int(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValidationError("year must be an integer", field="year") from exc

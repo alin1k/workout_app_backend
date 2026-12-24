@@ -1,4 +1,4 @@
-"""Dev-only seed data: two known logins, a movement catalogue and a few weeks
+"""Dev-only seed data: three known logins, a movement catalogue and a few weeks
 of workout history for each user.
 
 Runs automatically on `docker compose up` (see docker-compose.override.yml).
@@ -55,6 +55,9 @@ MOVEMENTS = [
 
 # Each template line: (movement, starting weight in kg or None for bodyweight,
 # kg added every time the template comes round again, reps per set).
+# A movement that shouldn't just go up every time lists its rounds instead:
+# (movement, [(weight, reps, RIR or None), ...]), one entry per round and 3 equal
+# sets each. None in place of a round leaves the movement out of that workout.
 # Each schedule line: (days ago, template name, notes).
 USERS = [
     {
@@ -124,6 +127,57 @@ USERS = [
             (2, "Lower body", "Squats finally feel stable."),
         ],
     },
+    {
+        # One of everything the Progress screen can show. It looks at the last
+        # 7 days, so the picture shifts as this history gets older.
+        "username": "progress",
+        "password": "progress",
+        "is_admin": False,
+        "templates": {
+            "Push day": [
+                # stalled, with reps to spare
+                ("Bench Press", [(70, 8, None), (70, 8, 3), (70, 8, 3), (70, 8, 3), (70, 8, 3)]),
+                # improving
+                ("Overhead Press", 40, 2.5, [8, 7, 6]),
+                # holding: last progress two sessions ago
+                ("Incline Dumbbell Press", [(22, 10, None), (24, 10, 1), (26, 10, 1), (26, 10, 1), (26, 10, 1)]),
+                # stalled, RIR never logged
+                ("Triceps Pushdown", [(25, 12, None)] * 5),
+            ],
+            "Pull day": [
+                ("Deadlift", 110, 5, [5, 5, 5]),
+                ("Pull-Up", None, 0, [8, 7, 6]),
+                # improving through RIR only: same sets, more left in the tank
+                ("Barbell Row", [(60, 8, None), (60, 8, 0), (60, 8, 0), (60, 8, 1), (60, 8, 2)]),
+                # stalled, every set to failure
+                ("Barbell Curl", [(30, 10, None), (30, 10, 0), (30, 10, 0), (30, 10, 0), (30, 10, 0)]),
+                # too early to tell
+                ("Lat Pulldown", [None, None, None, (55, 10, 2), (55, 10, 1)]),
+            ],
+            # Not trained in the last 7 days, so legs fall behind.
+            "Leg day": [
+                ("Squat", 90, 5, [6, 6, 5]),
+                ("Romanian Deadlift", 80, 5, [8, 8, 8]),
+                ("Leg Press", 140, 10, [10, 10, 10]),
+            ],
+        },
+        "schedule": [
+            (34, "Push day", None),
+            (32, "Pull day", None),
+            (30, "Leg day", None),
+            (27, "Push day", None),
+            (25, "Pull day", None),
+            (23, "Leg day", None),
+            (20, "Push day", None),
+            (18, "Pull day", None),
+            (16, "Leg day", None),
+            (13, "Push day", None),
+            (11, "Pull day", None),
+            (9, "Leg day", None),
+            (5, "Push day", None),
+            (2, "Pull day", None),
+        ],
+    },
 ]
 
 
@@ -181,7 +235,21 @@ def seed_workouts(user: User, spec: dict, movements: dict[str, ExerciseType], re
             notes=notes,
             performed_at=today - timedelta(days=days_ago),
         )
-        for order, (movement, start, step, reps) in enumerate(spec["templates"][template], 1):
+        for order, (movement, *plan) in enumerate(spec["templates"][template], 1):
+            if len(plan) == 1:
+                if plan[0][round_no] is None:
+                    continue
+                weight, rep_count, rir = plan[0][round_no]
+                workout.exercises.append(Exercise(
+                    exercise_type=movements[movement],
+                    order=order,
+                    sets=[
+                        ExerciseSet(set_number=n, reps=rep_count, weight=weight, rir=rir)
+                        for n in (1, 2, 3)
+                    ],
+                ))
+                continue
+            start, step, reps = plan
             exercise = Exercise(exercise_type=movements[movement], order=order)
             weight = None if start is None else start + step * round_no
             for set_number, rep_count in enumerate(reps, 1):

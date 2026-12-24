@@ -35,11 +35,34 @@ def wrapped():
     return jsonify(wrapped_service.get_wrapped(_user_id(), _wrapped_year(tz), tz))
 
 
-@dashboard_bp.get("/progress")
+# The Progress screen, one endpoint per section.
+
+@dashboard_bp.get("/progress/attention")
 @jwt_required()
-def progress_overview():
-    """The Progress screen: lift status, muscle balance, recent wins."""
-    return jsonify(progress_service.get_progress_overview(_user_id()))
+def progress_attention():
+    return jsonify(progress_service.get_attention(_user_id()))
+
+
+@dashboard_bp.get("/progress/lifts")
+@jwt_required()
+def progress_lifts():
+    pagination = parse_pagination(request.args)
+    items, total = progress_service.get_lifts(
+        _user_id(), pagination.limit, pagination.offset
+    )
+    return jsonify(paginated_response(items, total, pagination))
+
+
+@dashboard_bp.get("/progress/muscles")
+@jwt_required()
+def progress_muscles():
+    return jsonify({"muscles": progress_service.get_muscles(_user_id())})
+
+
+@dashboard_bp.get("/progress/wins")
+@jwt_required()
+def progress_wins():
+    return jsonify({"wins": progress_service.get_wins(_user_id())})
 
 
 @dashboard_bp.get("/progress/<int:exercise_type_id>")

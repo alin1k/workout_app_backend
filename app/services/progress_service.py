@@ -1,17 +1,24 @@
 """The Progress screen: is the training working, and what should change?
 
-Three questions, answered from logged working sets (warm-ups are left out):
-  * lifts   - is each current exercise improving, holding or stalled?
-  * muscles - how do the last 7 days compare with a usual week, per muscle group?
-  * wins    - which records fell recently?
-`attention` picks the few things worth acting on out of the first two.
+Four sections, each with its own endpoint, answered from logged working sets
+(warm-ups are left out):
+  * lifts     - is each current exercise improving, holding or stalled?
+  * muscles   - how do the last 7 days compare with a usual week, per muscle group?
+  * wins      - which records fell recently?
+  * attention - the few things worth acting on out of lifts and muscles.
+
+Each one loads only the sets it needs, so the screen doesn't get slower with
+every workout logged:
+  * lifts     - the lifts on the requested page, over HISTORY_DAYS
+  * muscles   - counts per muscle group over the last few weeks
+  * wins      - the last WINS_DAYS. A record has to beat everything before it, so
+                older sets come along too, but summarised by the database
+  * attention - every current lift, over HISTORY_DAYS
 
 About RIR (reps in reserve). It's optional and newer than most of the data, so a
 set without it is "unknown", never "to failure". RIR therefore only ever compares
 rated sets with rated sets: otherwise the first session with RIR filled in would
 look like a jump in strength.
-
-`get_progress_overview` loads the data; `build_overview` is the pure computation.
 """
 
 import logging
@@ -19,7 +26,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func
+from sqlalchemy import case, distinct, func
 
 from app.extensions import db
 from app.models.exercise import Exercise
@@ -31,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 # A lift not trained for this long is no longer part of the current routine.
 CURRENT_LIFT_DAYS = 42
+# How far back a lift's status and trend look. Shared by lifts and attention, so
+# the two sections always agree.
+HISTORY_DAYS = 182
 # Fewer sessions than this say nothing about a trend yet.
 MIN_SESSIONS = 3
 # A session is progress when it beats the best of this many sessions before it.
@@ -106,76 +116,195 @@ class _Session:
     rated: float | None
 
 
-def get_progress_overview(user_id: int) -> dict:
-    logger.info("Building progress overview for user_id=%s", user_id)
-    return build_overview(_load_sets(user_id), datetime.now(timezone.utc))
+@dataclass(frozen=True)
+class _PastSets:
+    """All older sets of one lift with the same weight and reps, as one row.
+
+    Keeping only the best RIR (None if none were rated) loses nothing: records
+    are only ever compared with the best set at a given weight and reps.
+    """
+
+    reps: int
+    load: float
+    rir: int | None
 
 
-def _load_sets(user_id: int) -> list[SetRow]:
-    """Every working set the user has logged, oldest first."""
-    effective = func.coalesce(Workout.performed_at, Workout.created_at)
-    rows = (
-        db.session.query(
-            Workout.id,
-            effective,
-            ExerciseType.id,
-            ExerciseType.name,
-            ExerciseType.muscle_group,
-            ExerciseSet.reps,
-            ExerciseSet.weight,
-            ExerciseSet.rir,
-        )
-        .join(Exercise, Exercise.workout_id == Workout.id)
-        .join(ExerciseType, ExerciseType.id == Exercise.exercise_type_id)
-        .join(ExerciseSet, ExerciseSet.exercise_id == Exercise.id)
-        .filter(Workout.user_id == user_id)
-        .order_by(
-            effective, Workout.id, Exercise.order, ExerciseSet.set_number, ExerciseSet.id
-        )
-        .all()
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+def get_lifts(user_id: int, limit: int, offset: int) -> tuple[list[dict], int]:
+    """One page of current lifts, most trained first, and how many there are."""
+    logger.info(
+        "Building progress lifts for user_id=%s limit=%s offset=%s", user_id, limit, offset
     )
-    return [SetRow(row[0], _aware(row[1]), *row[2:]) for row in rows]
+    now = datetime.now(timezone.utc)
+    query = _recent_types(user_id, now, CURRENT_LIFT_DAYS)
+    total = query.count()
+    type_ids = [row.id for row in query.limit(limit).offset(offset)]
+    return _load_lifts(user_id, type_ids, now), total
+
+
+def get_muscles(user_id: int) -> list[dict]:
+    logger.info("Building progress muscles for user_id=%s", user_id)
+    now = datetime.now(timezone.utc)
+    first, _ = _training_span(user_id, now)
+    return _muscles(user_id, first, now) if first else []
+
+
+def get_wins(user_id: int) -> list[dict]:
+    """The newest record of each lift, for the lifts that set one recently."""
+    logger.info("Building progress wins for user_id=%s", user_id)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=WINS_DAYS)
+    type_ids = [row.id for row in _recent_types(user_id, now, WINS_DAYS)]
+    sessions = _load_sessions(user_id, type_ids, now, since)
+    older = _load_past_sets(user_id, type_ids, since)
+    wins = [
+        win
+        for type_id in type_ids
+        if (win := _latest_win(sessions[type_id], older.get(type_id, [])))
+    ]
+    wins.sort(key=lambda win: win["date"], reverse=True)
+    return wins[:MAX_WINS]
+
+
+def get_attention(user_id: int) -> dict:
+    """The few things worth acting on, most important first.
+
+    `days_since_last_workout` is None for a user who hasn't logged anything yet;
+    `has_trends` says whether any lift has enough sessions to be judged, which
+    tells "nothing is wrong" apart from "can't tell yet".
+    """
+    logger.info("Building progress attention for user_id=%s", user_id)
+    now = datetime.now(timezone.utc)
+    first, last = _training_span(user_id, now)
+    if first is None:
+        return {"days_since_last_workout": None, "has_trends": False, "items": []}
+
+    days_since = (now - last).days
+    # After a week off every muscle is low. Say that once instead.
+    if days_since >= WEEK.days:
+        return {
+            "days_since_last_workout": days_since,
+            "has_trends": False,
+            "items": [{"kind": "inactive", "days": days_since}],
+        }
+
+    type_ids = [row.id for row in _recent_types(user_id, now, CURRENT_LIFT_DAYS)]
+    lifts = _load_lifts(user_id, type_ids, now)
+    return {
+        "days_since_last_workout": days_since,
+        "has_trends": any(lift["status"] != "new" for lift in lifts),
+        "items": _attention_items(lifts, _muscles(user_id, first, now)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------
+
+def _effective_column():
+    return func.coalesce(Workout.performed_at, Workout.created_at)
 
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
-def build_overview(rows: list[SetRow], now: datetime) -> dict:
-    """The whole payload. `rows` must be sorted oldest first."""
-    # Workouts planned for later haven't happened yet.
-    rows = [r for r in rows if r.when <= now]
+def _user_sets(user_id: int, now: datetime, *columns):
+    """Query over the user's logged sets, joined with everything around them.
+    Workouts planned for later haven't happened yet, so they're left out."""
+    return (
+        db.session.query(*columns)
+        .select_from(Workout)
+        .join(Exercise, Exercise.workout_id == Workout.id)
+        .join(ExerciseType, ExerciseType.id == Exercise.exercise_type_id)
+        .join(ExerciseSet, ExerciseSet.exercise_id == Exercise.id)
+        .filter(Workout.user_id == user_id, _effective_column() <= now)
+    )
+
+
+def _training_span(
+    user_id: int, now: datetime
+) -> tuple[datetime, datetime] | tuple[None, None]:
+    """When the user's first and latest workouts were."""
+    effective = _effective_column()
+    first, last = _user_sets(user_id, now, func.min(effective), func.max(effective)).one()
+    return (_aware(first), _aware(last)) if first else (None, None)
+
+
+def _recent_types(user_id: int, now: datetime, days: int):
+    """Ids of the lifts trained in the last `days` days. The ones trained most
+    often come first: those are the ones the user cares about."""
+    return (
+        _user_sets(user_id, now, ExerciseType.id)
+        .filter(_effective_column() >= now - timedelta(days=days))
+        .group_by(ExerciseType.id, ExerciseType.name)
+        .order_by(
+            func.count(distinct(Workout.id)).desc(), ExerciseType.name, ExerciseType.id
+        )
+    )
+
+
+def _load_sessions(
+    user_id: int, type_ids: list[int], now: datetime, since: datetime
+) -> dict[int, list[_Session]]:
+    """Sessions of the given lifts from `since` on, oldest first, by exercise type id."""
+    if not type_ids:
+        return {}
+    effective = _effective_column()
+    query = _user_sets(
+        user_id,
+        now,
+        Workout.id,
+        effective,
+        ExerciseType.id,
+        ExerciseType.name,
+        ExerciseType.muscle_group,
+        ExerciseSet.reps,
+        ExerciseSet.weight,
+        ExerciseSet.rir,
+    ).filter(ExerciseType.id.in_(type_ids), effective >= since)
+    query = query.order_by(
+        effective, Workout.id, Exercise.order, ExerciseSet.set_number, ExerciseSet.id
+    )
 
     by_type: dict[int, list[SetRow]] = defaultdict(list)
-    for r in rows:
-        by_type[r.exercise_type_id].append(r)
+    for row in query:
+        by_type[row[2]].append(SetRow(row[0], _aware(row[1]), *row[2:]))
+    return {type_id: _sessions(rows) for type_id, rows in by_type.items()}
 
-    lifts = []
-    wins = []
-    for type_rows in by_type.values():
-        # Once a lift has been loaded, its bodyweight sets aren't comparable.
-        if any(r.load for r in type_rows):
-            type_rows = [r for r in type_rows if r.load]
-        sessions = _sessions(type_rows)
-        if now - sessions[-1].when <= timedelta(days=CURRENT_LIFT_DAYS):
-            lifts.append(_lift(sessions, now))
-        win = _latest_win(sessions, now - timedelta(days=WINS_DAYS))
-        if win:
-            wins.append(win)
 
-    # The lifts trained most often lately are the ones the user cares about.
-    lifts.sort(key=lambda lift: (-lift["recent_sessions"], lift["exercise_type"]["name"]))
-    wins.sort(key=lambda win: win["date"], reverse=True)
-    muscles = _muscles(rows, now)
-    days_since = (now - rows[-1].when).days if rows else None
+def _load_past_sets(
+    user_id: int, type_ids: list[int], before: datetime
+) -> dict[int, list[_PastSets]]:
+    """What the given lifts had been done with before `before`, by exercise type
+    id. One row per weight and reps, so years of training stay a short list."""
+    if not type_ids:
+        return {}
+    rows = (
+        _user_sets(
+            user_id,
+            before,
+            ExerciseType.id,
+            ExerciseSet.reps,
+            ExerciseSet.weight,
+            func.max(ExerciseSet.rir),
+        )
+        .filter(ExerciseType.id.in_(type_ids), _effective_column() < before)
+        .group_by(ExerciseType.id, ExerciseSet.reps, ExerciseSet.weight)
+    )
+    by_type: dict[int, list[_PastSets]] = defaultdict(list)
+    for type_id, reps, weight, rir in rows:
+        by_type[type_id].append(_PastSets(reps, weight or 0.0, rir))
+    return by_type
 
-    return {
-        "days_since_last_workout": days_since,
-        "attention": _attention(lifts, muscles, days_since),
-        "lifts": lifts,
-        "muscles": muscles,
-        "wins": wins[:MAX_WINS],
-    }
+
+def _load_lifts(user_id: int, type_ids: list[int], now: datetime) -> list[dict]:
+    """Status of the given lifts, in the given order."""
+    sessions = _load_sessions(user_id, type_ids, now, now - timedelta(days=HISTORY_DAYS))
+    return [_lift(sessions[type_id]) for type_id in type_ids]
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +312,10 @@ def build_overview(rows: list[SetRow], now: datetime) -> dict:
 # ---------------------------------------------------------------------------
 
 def _sessions(rows: list[SetRow]) -> list[_Session]:
+    # Once a lift has been loaded, its bodyweight sets aren't comparable.
+    if any(r.load for r in rows):
+        rows = [r for r in rows if r.load]
+
     by_workout: dict[int, list[SetRow]] = {}
     for r in rows:
         by_workout.setdefault(r.workout_id, []).append(r)
@@ -214,7 +347,7 @@ def _progress_kind(session: _Session, before: list[_Session]) -> str | None:
     return "rir"
 
 
-def _lift(sessions: list[_Session], now: datetime) -> dict:
+def _lift(sessions: list[_Session]) -> dict:
     # The first session is the baseline, so it counts as the last progress made.
     last_index, kind = 0, None
     for i in range(1, len(sessions)):
@@ -239,7 +372,6 @@ def _lift(sessions: list[_Session], now: datetime) -> dict:
     trend = trend[-TREND_POINTS:]
     use_rir = all(s.rated is not None for s in trend)
     first, latest = sessions[0].top, sessions[-1]
-    recent_from = now - timedelta(days=CURRENT_LIFT_DAYS)
 
     return {
         "exercise_type": _exercise_type(first),
@@ -247,7 +379,6 @@ def _lift(sessions: list[_Session], now: datetime) -> dict:
         "progress_kind": kind if status == "improving" else None,
         "sessions_since_progress": since,
         "effort": _effort(sessions[last_index + 1:]) if status == "stalled" else None,
-        "recent_sessions": sum(1 for s in sessions if s.when >= recent_from),
         "last_date": latest.when.isoformat(),
         "top_set": latest.top.to_dict(),
         "trend": [round(s.rated if use_rir else s.plain, 1) for s in trend],
@@ -279,19 +410,27 @@ def _exercise_type(row: SetRow) -> dict:
 # Wins
 # ---------------------------------------------------------------------------
 
-def _latest_win(sessions: list[_Session], since: datetime) -> dict | None:
-    """The newest record of one lift, if it's recent. The first session ever
-    only sets the bar, so it can't be a win."""
-    for i in range(len(sessions) - 1, 0, -1):
-        if sessions[i].when < since:
+def _latest_win(sessions: list[_Session], older: list[_PastSets]) -> dict | None:
+    """The newest record of one lift among its recent `sessions`. The first
+    session ever only sets the bar, so it can't be a win."""
+    # Same rule as in _sessions, across recent and older sets: once a lift has
+    # been loaded, its bodyweight sets aren't comparable.
+    if any(s.load for session in sessions for s in session.sets):
+        older = [p for p in older if p.load]
+    elif any(p.load for p in older):
+        return None
+
+    for i in range(len(sessions) - 1, -1, -1):
+        past = older + [s for before in sessions[:i] for s in before.sets]
+        if not past:
             return None
-        win = _session_win(sessions[i], [s for past in sessions[:i] for s in past.sets])
+        win = _session_win(sessions[i], past)
         if win:
             return win
     return None
 
 
-def _session_win(session: _Session, past: list[SetRow]) -> dict | None:
+def _session_win(session: _Session, past: list[SetRow | _PastSets]) -> dict | None:
     heaviest_before = max(p.load for p in past)
     # Heaviest first, so the most impressive set of the session is the one shown.
     sets = sorted(session.sets, key=lambda s: (s.load, s.reps, s.rir or 0), reverse=True)
@@ -334,30 +473,40 @@ def _session_win(session: _Session, past: list[SetRow]) -> dict | None:
 # Muscle groups
 # ---------------------------------------------------------------------------
 
-def _muscles(rows: list[SetRow], now: datetime) -> list[dict]:
+def _muscles(user_id: int, first: datetime, now: datetime) -> list[dict]:
     """Sets per muscle group over the last 7 days, next to a usual week.
 
     Rolling days rather than a calendar week, which would look low every Monday.
-    `usual` is None until there are enough full weeks to average.
+    `first` is when the user started training: `usual` is None until there are
+    enough full weeks to average.
     """
-    if not rows:
-        return []
     week_start = now - WEEK
-    weeks = min(USUAL_WEEKS, (week_start - rows[0].when) // WEEK)
-    usual_start = week_start - max(weeks, 0) * WEEK
+    weeks = max(0, min(USUAL_WEEKS, (week_start - first) // WEEK))
 
+    effective = _effective_column()
+    this_week = effective >= week_start
+    # The top RIR value means "more than 2 left": too light to be a hard set.
+    easy = this_week & (ExerciseSet.rir == MAX_RIR)
+    rows = (
+        _user_sets(
+            user_id,
+            now,
+            ExerciseType.muscle_group,
+            func.count(case((this_week, 1))),
+            func.count(case((easy, 1))),
+            func.count(),
+        )
+        .filter(effective >= week_start - weeks * WEEK)
+        .group_by(ExerciseType.muscle_group)
+    )
+
+    # Merged here because muscle_group is free text: "Legs" and "legs " are one group.
     groups: dict[str, dict] = defaultdict(lambda: {"sets": 0, "easy_sets": 0, "before": 0})
-    for r in rows:
-        if r.when < usual_start:
-            continue
-        group = groups[(r.muscle_group or "").strip().lower() or "other"]
-        if r.when < week_start:
-            group["before"] += 1
-        else:
-            group["sets"] += 1
-            # The top RIR value means "more than 2 left": too light to be a hard set.
-            if r.rir == MAX_RIR:
-                group["easy_sets"] += 1
+    for muscle_group, sets, easy_sets, total in rows:
+        group = groups[(muscle_group or "").strip().lower() or "other"]
+        group["sets"] += sets
+        group["easy_sets"] += easy_sets
+        group["before"] += total - sets
 
     has_usual = weeks >= MIN_USUAL_WEEKS
     result = []
@@ -382,14 +531,7 @@ def _muscles(rows: list[SetRow], now: datetime) -> list[dict]:
 # Attention
 # ---------------------------------------------------------------------------
 
-def _attention(lifts: list[dict], muscles: list[dict], days_since: int | None) -> list[dict]:
-    """The few things worth acting on, most important first."""
-    if days_since is None:
-        return []
-    # After a week off every muscle is low. Say that once instead.
-    if days_since >= WEEK.days:
-        return [{"kind": "inactive", "days": days_since}]
-
+def _attention_items(lifts: list[dict], muscles: list[dict]) -> list[dict]:
     stalled = [
         {
             "kind": "stalled",

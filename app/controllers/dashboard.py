@@ -3,7 +3,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from app.api_version import API_PREFIX
 from app.pagination import paginated_response, parse_pagination
-from app.services import dashboard_service, wrapped_service
+from app.services import dashboard_service, progress_service, wrapped_service
 from app.services.errors import ValidationError
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix=f"{API_PREFIX}/dashboard")
@@ -33,6 +33,13 @@ def wrapped():
     current one in that timezone."""
     tz = wrapped_service.resolve_timezone(request.args.get("tz"))
     return jsonify(wrapped_service.get_wrapped(_user_id(), _wrapped_year(tz), tz))
+
+
+@dashboard_bp.get("/progress")
+@jwt_required()
+def progress_overview():
+    """The Progress screen: lift status, muscle balance, recent wins."""
+    return jsonify(progress_service.get_progress_overview(_user_id()))
 
 
 @dashboard_bp.get("/progress/<int:exercise_type_id>")

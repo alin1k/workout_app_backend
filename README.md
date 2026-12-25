@@ -29,7 +29,7 @@ What happens on `up`:
 1. Postgres starts; healthcheck waits until it accepts connections.
 2. The `web` container starts (only after Postgres is healthy).
 3. `web` runs `flask db upgrade` to apply any pending migrations.
-4. `web` starts the Flask dev server on `http://localhost:5000` with `--debug` (auto-reload).
+4. `web` starts the Flask dev server on `http://localhost:5005` with `--debug` (auto-reload).
 
 Source code is bind-mounted (`./app`, `./migrations`) so edits trigger an immediate Flask reload — no rebuild needed.
 
@@ -63,21 +63,27 @@ docker compose exec web flask --app app create-admin <username>
 
 ## Compose file layout
 
-- `docker-compose.yml` — base definition shared by every environment.
+- `docker-compose.yml` — base definition for local development.
 - `docker-compose.override.yml` — dev-only extras (host DB port, source bind mounts, `--debug` Flask server). Compose loads this **automatically** on a bare `docker compose up`.
-- `docker-compose.prod.yml` — prod-only extras (gunicorn, `restart: unless-stopped`, external `web` network). Loaded only when passed explicitly with `-f`.
-
-Passing `-f` disables auto-loading of the override file, so the prod command never picks up dev settings.
+- `docker-compose.prod.yml` — the complete production stack, used on its own. It runs the published GHCR image and is copied to the VPS as `/opt/workout_app/compose.yml`.
 
 ## Running in prod
 
+Every push to `main` builds `ghcr.io/alin1k/workout_app_backend`, tagged with the commit SHA and `latest`, then deploys that SHA to the VPS.
+
+On the VPS, `/opt/workout_app` holds only `compose.yml` and `.env`. The `.env` needs `IMAGE_TAG`, `SECRET_KEY`, `JWT_SECRET_KEY`, `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`. The API listens on `127.0.0.1:5005`, behind Caddy.
+
+To roll back, set `IMAGE_TAG` in that `.env` to an older commit SHA and run:
+
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+docker compose up -d --wait
 ```
+
+This does not undo database migrations. If the older image lacks a migration that was already applied, its startup `db upgrade` fails, so downgrade the database with the newer image first.
 
 ## Ports
 
-- `5000` — Flask
+- `5005` — Flask (mapped from container's 5000)
 - `5433` — Postgres (mapped from container's 5432; configurable via `POSTGRES_HOST_PORT` in `.env`)
 
 ## Generating migrations

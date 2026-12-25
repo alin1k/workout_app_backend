@@ -1,23 +1,58 @@
 name: Deploy backend
 
-# On every push to main, SSH into the VPS, pull the latest code and let
-# Docker Compose rebuild + recreate only the changed services in place.
-# The image is built on the VPS (the `web` service uses `build: .`), so
-# CI itself has nothing to build — it just triggers the remote deploy.
+# On every push to main, build the image and push it to GHCR, then have the VPS
+# pull that exact image. No source code or build happens on the VPS.
 on:
   push:
     branches: [main]
   workflow_dispatch: {}
 
-# Avoid overlapping deploys clobbering each other.
+# Queue deploys instead of cancelling: a cancelled one could stop mid-migration.
 concurrency:
   group: deploy-backend
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/alin1k/workout_app_backend
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Configure SSH
         run: |
           mkdir -p ~/.ssh
@@ -26,22 +61,28 @@ jobs:
           printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
+      - name: Copy compose file
+        run: |
+          scp -i ~/.ssh/deploy_key -o UserKnownHostsFile=~/.ssh/known_hosts \
+            docker-compose.prod.yml \
+            "alin@${{ secrets.SSH_HOST }}:/opt/workout_app/compose.yml"
+
       - name: Deploy to VPS
         run: |
           ssh -i ~/.ssh/deploy_key -o UserKnownHostsFile=~/.ssh/known_hosts \
-            "alin@${{ secrets.SSH_HOST }}" 'bash -s' <<'EOF'
+            "alin@${{ secrets.SSH_HOST }}" "bash -s -- ${{ github.sha }}" <<'EOS'
           set -euo pipefail
-          cd /home/alin/workout_app_backend
+          cd /opt/workout_app
 
-          # Force the working tree to exactly match origin/main.
-          git fetch --prune origin
-          git reset --hard origin/main
+          # Record the tag in .env so manual compose commands use it too.
+          sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$1/" .env
+          grep -qx "IMAGE_TAG=$1" .env
 
-          # Rebuild and recreate only the services that changed, no downtime
-          # for unchanged ones. Explicit -f flags keep this pure-prod and
-          # prevent docker-compose.override.yml (the dev config) auto-loading.
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+          docker compose pull web
+          # --wait fails the job if a container does not become healthy.
+          docker compose up -d --wait --wait-timeout 120
 
-          # Reclaim disk from the now-dangling old image layers.
-          docker image prune -f
-          EOF
+          # Drop images unused for 30 days; recent ones stay for rollback.
+          docker image prune -af --filter "until=720h" \
+            --filter "label=org.opencontainers.image.source=https://github.com/${{ github.repository }}"
+          EOS
